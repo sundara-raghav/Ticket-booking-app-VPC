@@ -1,8 +1,8 @@
 # CineBook
 
 CineBook is a movie ticket booking platform. The current implementation
-provides a Flask application foundation and Supabase PostgreSQL connectivity,
-with an initial database schema and row-level security policies.
+provides a responsive movie discovery and booking experience backed by Flask
+and Supabase PostgreSQL, with row-level security policies.
 
 ## Local setup
 
@@ -83,6 +83,12 @@ appropriate project limits and email protections before production use.
 
 ### Movie discovery
 
+Visit `/` for the responsive CineBook web experience. Browse and filter the
+published catalog, inspect showtimes, choose available seats, and create a
+pending booking. Sign in or register from the page to reserve seats; use
+“My bookings” to view or cancel pending bookings. The interface is served by
+Flask and uses the same JSON API as other clients.
+
 `GET /movies` serves the local published catalog and supports `q`, `genre`,
 `language`, `city`, `status`, `sort`, `page`, and `per_page` filters. Sort by
 `popularity` (the stored `popularity_score`) or `release_date`. City filtering
@@ -136,6 +142,24 @@ seat-map reads and new lock attempts; run `flask --app wsgi cleanup-seat-locks`
 periodically as an additional cleanup task after applying database migrations.
 Seat availability never depends on browser-side checks.
 
+### Pending bookings
+
+Create a pending booking with `POST /bookings`, sending the selected
+`show_id` and the lock group's `lock_token`. A successful first request returns
+HTTP 201; a retry with the same still-valid token returns the existing booking.
+Customers can list their own bookings with `GET /bookings`, read one with
+`GET /bookings/<uuid>`, and cancel a pending booking with
+`POST /bookings/<uuid>/cancel`. Booking history and cancellation are limited to
+the authenticated profile; a booking's seats remain held until cancellation
+or expiry. The cleanup command expires bookings before releasing their seats.
+
+Pending bookings expire after 10 minutes by default, capped at the show start.
+Set `PENDING_BOOKING_TTL_SECONDS` in deployment configuration to a value from 60
+to 3600. `BOOKING_CONVENIENCE_FEE` is a fixed per-booking amount and
+`BOOKING_TAX_RATE` is a decimal fraction from 0 to 1; both default to zero, so
+pricing does not add fees or taxes until configured. The server calculates the
+totals from show-seat prices and does not accept client-supplied prices.
+
 ### Run the application
 
 With `.env` configured, start the development server:
@@ -165,6 +189,9 @@ pytest
 | `SUPABASE_URL` | Supabase project URL used by the server-side Auth client. |
 | `SUPABASE_ANON_KEY` | Supabase public/anon API key used only server-side here; never use the service-role key. |
 | `TMDB_ACCESS_TOKEN` | Optional TMDB API Read Access Token for administrator metadata search. |
+| `BOOKING_CONVENIENCE_FEE` | Fixed fee per booking, defaults to `0.00`. |
+| `BOOKING_TAX_RATE` | Tax fraction applied to subtotal plus fee, from `0` to `1`; defaults to `0.00`. |
+| `PENDING_BOOKING_TTL_SECONDS` | Pending booking lifetime (60–3600 seconds), defaults to 600. |
 
 Production configuration keeps session cookies secure, HTTP-only, and
 SameSite=Lax. Do not use the development configuration behind a public

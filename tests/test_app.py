@@ -188,6 +188,43 @@ def app():
         db.session.execute(
             text(
                 """
+                CREATE TABLE bookings (
+                    id TEXT PRIMARY KEY,
+                    booking_code TEXT NOT NULL UNIQUE,
+                    profile_id TEXT NOT NULL,
+                    show_id TEXT NOT NULL,
+                    status TEXT NOT NULL DEFAULT 'PENDING',
+                    subtotal NUMERIC NOT NULL,
+                    convenience_fee NUMERIC NOT NULL DEFAULT 0,
+                    tax NUMERIC NOT NULL DEFAULT 0,
+                    total NUMERIC NOT NULL,
+                    currency TEXT NOT NULL DEFAULT 'INR',
+                    expires_at TIMESTAMP,
+                    confirmed_at TIMESTAMP,
+                    cancelled_at TIMESTAMP,
+                    created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                    updated_at TIMESTAMP
+                )
+                """
+            )
+        )
+        db.session.execute(
+            text(
+                """
+                CREATE TABLE booking_seats (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    booking_id TEXT NOT NULL,
+                    show_id TEXT NOT NULL,
+                    show_seat_id INTEGER NOT NULL,
+                    status TEXT NOT NULL DEFAULT 'HELD',
+                    price NUMERIC NOT NULL
+                )
+                """
+            )
+        )
+        db.session.execute(
+            text(
+                """
                 INSERT INTO seat_categories (id, name, price_multiplier)
                 VALUES
                     (:regular_id, 'Regular', 1.0),
@@ -212,6 +249,22 @@ def test_health_endpoint(app):
 
     assert response.status_code == 200
     assert response.get_json() == {"service": "cinebook", "status": "ok"}
+
+
+def test_home_page_serves_cinebook_ui_assets(app):
+    client = app.test_client()
+
+    page = client.get("/")
+    styles = client.get("/static/css/app.css")
+    scripts = client.get("/static/js/app.js")
+
+    assert page.status_code == 200
+    assert b"Find your" in page.data
+    assert b"/static/css/app.css" in page.data
+    assert styles.status_code == 200
+    assert b".movie-grid" in styles.data
+    assert scripts.status_code == 200
+    assert b"handleSeatAction" in scripts.data
 
 
 def test_readiness_endpoint_checks_database(app):
@@ -985,6 +1038,7 @@ def test_expired_seat_locks_are_cleaned_during_seat_map_read(app):
     profile_id = str(uuid4())
     old_token_hash = hashlib.sha256(b"expired-token").hexdigest()
     expired_at = datetime.now(timezone.utc) - timedelta(minutes=1)
+    expired_at_db = expired_at.strftime("%Y-%m-%d %H:%M:%S")
     with app.app_context():
         db.session.execute(
             text(
@@ -1056,3 +1110,164 @@ def test_seat_lock_rejects_duplicate_and_unknown_seat_ids(app):
     )
     assert unknown.status_code == 400
     assert unknown.get_json()["error"] == "seat_not_found_for_show"
+
+
+def test_booking_creation_is_idempotent_owned_and_cancellable(app):
+    show_id, seat_ids, show_seat_ids = _seed_show_with_seats(app, seat_count=2)
+    owner_client = app.test_client()
+    other_client = app.test_client()
+    _login_as_test_user(app, owner_client, "CUSTOMER")
+    _login_as_test_user(app, other_client, "CUSTOMER")
+
+    lock_response = owner_client.post(
+        f"/shows/{show_id}/locks",
+        json={"seat_ids": seat_ids},
+    )
+    assert lock_response.status_code == 201
+    lock_token = lock_response.get_json()["lock_token"]
+    wrong_owner_booking = other_client.post(
+        "/bookings",
+        json={"show_id": show_id, "lock_token": lock_token},
+    )
+    assert wrong_owner_booking.status_code == 409
+    assert wrong_owner_booking.get_json()["error"] == (
+        "seat_lock_invalid_or_expired"
+    )
+
+    created = owner_client.post(
+        "/bookings",
+        json={"show_id": show_id, "lock_token": lock_token},
+    )
+    assert created.status_code == 201
+    booking = created.get_json()
+    assert booking["status"] == "PENDING"
+    assert booking["subtotal"] == "400.00"
+    assert booking["convenience_fee"] == "0.00"
+    assert booking["tax"] == "0.00"
+    assert booking["total"] == "400.00"
+    assert len(booking["seats"]) == 2
+    assert {seat["status"] for seat in booking["seats"]} == {"HELD"}
+
+    retry = owner_client.post(
+        "/bookings",
+        json={"show_id": show_id, "lock_token": lock_token},
+    )
+    assert retry.status_code == 200
+    assert retry.get_json()["id"] == booking["id"]
+
+    assert owner_client.get("/bookings").status_code == 200
+    assert (
+        other_client.get(f"/bookings/{booking['id']}").status_code == 404
+    )
+    assert (
+        other_client.post(f"/bookings/{booking['id']}/cancel").status_code
+        == 404
+    )
+    assert (
+        other_client.post(
+            f"/shows/{show_id}/locks",
+            json={"seat_ids": [seat_ids[0]]},
+        ).status_code
+        == 409
+    )
+    assert (
+        owner_client.delete(
+            f"/shows/{show_id}/locks",
+            json={"lock_token": lock_token},
+        ).status_code
+        == 404
+    )
+
+    cancelled = owner_client.post(f"/bookings/{booking['id']}/cancel")
+    assert cancelled.status_code == 200
+    assert cancelled.get_json()["status"] == "CANCELLED"
+    with app.app_context():
+        statuses = db.session.execute(
+            text(
+                "SELECT status FROM show_seats "
+                "WHERE id IN :ids ORDER BY id"
+            ).bindparams(bindparam("ids", expanding=True)),
+            {"ids": show_seat_ids},
+        ).scalars().all()
+        locks = db.session.execute(
+            text("SELECT COUNT(*) FROM seat_locks")
+        ).scalar_one()
+    assert statuses == ["AVAILABLE", "AVAILABLE"]
+    assert locks == 0
+
+
+def test_expired_pending_booking_releases_held_seats(app):
+    show_id, seat_ids, show_seat_ids = _seed_show_with_seats(app, seat_count=1)
+    client = app.test_client()
+    _login_as_test_user(app, client, "CUSTOMER")
+    lock = client.post(
+        f"/shows/{show_id}/locks",
+        json={"seat_ids": seat_ids},
+    ).get_json()
+    booking_response = client.post(
+        "/bookings",
+        json={"show_id": show_id, "lock_token": lock["lock_token"]},
+    )
+    assert booking_response.status_code == 201
+    booking_id = booking_response.get_json()["id"]
+    expired_at = datetime.now(timezone.utc) - timedelta(minutes=1)
+    expired_at_db = expired_at.strftime("%Y-%m-%d %H:%M:%S")
+    with app.app_context():
+        db.session.execute(
+            text(
+                "UPDATE bookings SET expires_at = :expires_at "
+                "WHERE id = :booking_id"
+            ),
+            {"expires_at": expired_at_db, "booking_id": booking_id},
+        )
+        db.session.execute(
+            text(
+                "UPDATE seat_locks SET expires_at = :expires_at "
+                "WHERE show_seat_id = :show_seat_id"
+            ),
+            {
+                "expires_at": expired_at_db,
+                "show_seat_id": show_seat_ids[0],
+            },
+        )
+        db.session.commit()
+
+    details = client.get(f"/bookings/{booking_id}")
+    assert details.status_code == 200
+    assert details.get_json()["status"] == "EXPIRED"
+    assert client.get(f"/shows/{show_id}/seats").get_json()["seats"][0][
+        "status"
+    ] == "AVAILABLE"
+    with app.app_context():
+        booking_seat_status = db.session.execute(
+            text("SELECT status FROM booking_seats WHERE booking_id = :id"),
+            {"id": booking_id},
+        ).scalar_one()
+        lock_count = db.session.execute(
+            text("SELECT COUNT(*) FROM seat_locks")
+        ).scalar_one()
+    assert booking_seat_status == "EXPIRED"
+    assert lock_count == 0
+
+
+def test_booking_uses_server_configured_fee_and_tax(app):
+    app.config["BOOKING_CONVENIENCE_FEE"] = "5.00"
+    app.config["BOOKING_TAX_RATE"] = "0.10"
+    show_id, seat_ids, _ = _seed_show_with_seats(app, seat_count=1)
+    client = app.test_client()
+    _login_as_test_user(app, client, "CUSTOMER")
+    lock = client.post(
+        f"/shows/{show_id}/locks",
+        json={"seat_ids": seat_ids},
+    ).get_json()
+
+    booking = client.post(
+        "/bookings",
+        json={"show_id": show_id, "lock_token": lock["lock_token"]},
+    )
+
+    assert booking.status_code == 201
+    assert booking.get_json()["subtotal"] == "200.00"
+    assert booking.get_json()["convenience_fee"] == "5.00"
+    assert booking.get_json()["tax"] == "20.50"
+    assert booking.get_json()["total"] == "225.50"

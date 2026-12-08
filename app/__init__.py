@@ -70,16 +70,20 @@ def create_app(
     from .blueprints.admin import admin_bp
     from .blueprints.api import api_bp
     from .blueprints.auth import auth_bp
+    from .blueprints.bookings import bookings_bp
     from .blueprints.movies import movies_bp
     from .blueprints.shows import shows_bp
     from .blueprints.theatres import theatres_bp
+    from .blueprints.web import web_bp
 
     app.register_blueprint(admin_bp)
     app.register_blueprint(api_bp)
     app.register_blueprint(auth_bp)
+    app.register_blueprint(bookings_bp)
     app.register_blueprint(movies_bp)
     app.register_blueprint(shows_bp)
     app.register_blueprint(theatres_bp)
+    app.register_blueprint(web_bp)
 
     @app.cli.command("cleanup-seat-locks")
     def cleanup_seat_locks_command():

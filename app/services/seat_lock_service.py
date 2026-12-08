@@ -7,6 +7,7 @@ from sqlalchemy import DateTime, bindparam, text
 from sqlalchemy.exc import IntegrityError
 
 from ..extensions import database_uuid, db, uuid_bind, uuid_list_bind
+from .booking_service import expire_pending_bookings
 
 MAX_SEATS_PER_LOCK = 10
 
@@ -80,6 +81,11 @@ def _expire_locked_seats(show_id=None, show_seat_ids=None):
             UPDATE show_seats
             SET status = 'AVAILABLE', updated_at = CURRENT_TIMESTAMP
             WHERE id IN :show_seat_ids AND status = 'LOCKED'
+              AND NOT EXISTS (
+                  SELECT 1 FROM booking_seats
+                  WHERE booking_seats.show_seat_id = show_seats.id
+                    AND booking_seats.status IN ('HELD', 'CONFIRMED')
+              )
             """
         ).bindparams(uuid_list_bind("show_seat_ids")),
         {"show_seat_ids": expired_ids},
@@ -88,6 +94,7 @@ def _expire_locked_seats(show_id=None, show_seat_ids=None):
 
 
 def cleanup_expired_seat_locks(show_id=None):
+    expire_pending_bookings(show_id=show_id)
     cleaned = _expire_locked_seats(show_id=show_id)
     db.session.commit()
     return cleaned
@@ -108,6 +115,7 @@ def get_seat_map(show_id, profile_id=None):
     if show is None:
         raise SeatSelectionError("show_not_found", 404)
 
+    expire_pending_bookings(show_id=show_id)
     _expire_locked_seats(show_id=show_id)
     db.session.commit()
 
@@ -181,6 +189,7 @@ def acquire_seat_locks(show_id, profile_id, seat_ids):
     if len(set(seat_ids)) != len(seat_ids):
         raise SeatSelectionError("duplicate_seat_selection", 400)
 
+    expire_pending_bookings(show_id=show_id)
     show = db.session.execute(
         text(
             """
@@ -226,7 +235,12 @@ def acquire_seat_locks(show_id, profile_id, seat_ids):
     current_rows = db.session.execute(
         text(
             """
-            SELECT id, status
+            SELECT id, status,
+                   EXISTS (
+                       SELECT 1 FROM booking_seats
+                       WHERE booking_seats.show_seat_id = show_seats.id
+                         AND booking_seats.status IN ('HELD', 'CONFIRMED')
+                   ) AS actively_booked
             FROM show_seats
             WHERE id IN :show_seat_ids
             ORDER BY id
@@ -235,7 +249,8 @@ def acquire_seat_locks(show_id, profile_id, seat_ids):
         {"show_seat_ids": show_seat_ids},
     ).all()
     if len(current_rows) != len(show_seat_ids) or any(
-        row.status != "AVAILABLE" for row in current_rows
+        row.status != "AVAILABLE" or row.actively_booked
+        for row in current_rows
     ):
         db.session.rollback()
         raise SeatSelectionError("seats_unavailable", 409)
@@ -321,6 +336,11 @@ def release_seat_locks(show_id, profile_id, raw_token):
               AND seat_locks.profile_id = :profile_id
               AND seat_locks.lock_token_hash = :token_hash
               AND seat_locks.expires_at > CURRENT_TIMESTAMP
+              AND NOT EXISTS (
+                  SELECT 1 FROM booking_seats
+                  WHERE booking_seats.show_seat_id = show_seats.id
+                    AND booking_seats.status IN ('HELD', 'CONFIRMED')
+              )
             ORDER BY show_seats.id
             """
             + _lock_clause("show_seats")

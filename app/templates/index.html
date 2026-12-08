@@ -1,0 +1,166 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <meta name="theme-color" content="#101116">
+    <meta name="description" content="Find a film, choose your seats, and book your next cinema night with CineBook.">
+    <title>CineBook — Your night at the movies</title>
+    <link rel="stylesheet" href="{{ url_for('static', filename='css/app.css') }}">
+    <script src="{{ url_for('static', filename='js/app.js') }}" defer></script>
+  </head>
+  <body>
+    <header class="site-header">
+      <a class="brand" href="/" aria-label="CineBook home">
+        <span class="brand-mark" aria-hidden="true">C</span>
+        <span>Cine<span>Book</span></span>
+      </a>
+      <nav class="header-actions" aria-label="Main navigation">
+        <a class="nav-link" href="#now-showing">Now showing</a>
+        <button class="button button-quiet" id="bookings-button" type="button" hidden>My bookings</button>
+        <button class="button button-outline" id="account-button" type="button">Sign in</button>
+      </nav>
+    </header>
+
+    <main>
+      <section class="hero" aria-labelledby="hero-title">
+        <div class="hero-copy">
+          <p class="eyebrow"><span class="live-dot"></span> THE BIG SCREEN, YOUR WAY</p>
+          <h1 id="hero-title">Make tonight<br>feel like <em>movie night.</em></h1>
+          <p class="hero-description">Find your next favorite. Pick the perfect seats. We’ll save you a place.</p>
+          <a class="button button-primary hero-cta" href="#now-showing">Explore movies <span aria-hidden="true">↘</span></a>
+        </div>
+        <div class="hero-art" aria-hidden="true">
+          <div class="hero-orbit orbit-one"></div>
+          <div class="hero-orbit orbit-two"></div>
+          <div class="hero-ticket">
+            <span class="ticket-kicker">TONIGHT’S PLAN</span>
+            <span class="ticket-star">✳</span>
+            <span class="ticket-label">A great film.<br>Even better seats.</span>
+            <span class="ticket-perforation"></span>
+            <span class="ticket-bottom">YOUR SEAT IS WAITING</span>
+          </div>
+          <span class="art-spark spark-one">✦</span>
+          <span class="art-spark spark-two">✳</span>
+        </div>
+        <div class="hero-footer">
+          <span>THE CINEBOOK EDIT</span>
+          <span>01 — FIND YOUR FILM</span>
+          <span>02 — PICK YOUR SEATS</span>
+          <span>03 — ENJOY THE SHOW</span>
+        </div>
+      </section>
+
+      <section class="movies-section page-wrap" id="now-showing" aria-labelledby="movies-title">
+        <div class="section-heading">
+          <div>
+            <p class="eyebrow eyebrow-dark">CURTAIN’S UP</p>
+            <h2 id="movies-title">Find your <em>next story.</em></h2>
+          </div>
+          <p class="section-note">The best seat in the house is the one you choose.</p>
+        </div>
+
+        <form class="filter-bar" id="movie-filters">
+          <label class="search-field">
+            <span class="sr-only">Search movies</span>
+            <span class="search-icon" aria-hidden="true">⌕</span>
+            <input id="search-input" name="q" type="search" placeholder="Search movies, moods, moments..." maxlength="100">
+          </label>
+          <label class="filter-field">
+            <span class="sr-only">Filter by city</span>
+            <span aria-hidden="true">⌖</span>
+            <input id="city-input" name="city" type="text" placeholder="Your city" maxlength="100">
+          </label>
+          <label class="select-field">
+            <span class="sr-only">Showtime status</span>
+            <select id="status-filter" name="status">
+              <option value="">All movies</option>
+              <option value="NOW_SHOWING">Now showing</option>
+              <option value="UPCOMING">Coming soon</option>
+            </select>
+          </label>
+          <label class="select-field sort-field">
+            <span class="sr-only">Sort movies</span>
+            <select id="sort-filter" name="sort">
+              <option value="popularity">Most loved</option>
+              <option value="release_date">Newest</option>
+            </select>
+          </label>
+          <button class="button button-dark filter-submit" type="submit">Find a film</button>
+        </form>
+
+        <div class="catalog-meta">
+          <p id="results-label" aria-live="polite">Loading the latest films...</p>
+          <span class="catalog-rule"></span>
+          <p>GOOD STORIES. GREAT SEATS.</p>
+        </div>
+        <div class="movie-grid" id="movie-grid" aria-live="polite"></div>
+        <div class="empty-state" id="empty-state" hidden>
+          <span class="empty-icon" aria-hidden="true">✳</span>
+          <h3>No movies in this frame.</h3>
+          <p>Try another title or city and we’ll look again.</p>
+        </div>
+        <div class="catalog-footer">
+          <button class="button button-outline-dark" id="load-more" type="button" hidden>Show more films <span aria-hidden="true">↓</span></button>
+        </div>
+      </section>
+    </main>
+
+    <footer class="site-footer">
+      <a class="brand brand-footer" href="/">
+        <span class="brand-mark" aria-hidden="true">C</span>
+        <span>Cine<span>Book</span></span>
+      </a>
+      <p>Your next great night starts here.</p>
+      <span>© <span id="current-year"></span> CINEBOOK</span>
+    </footer>
+
+    <dialog class="modal" id="movie-dialog" aria-labelledby="movie-dialog-title">
+      <button class="modal-close" type="button" data-close="movie-dialog" aria-label="Close movie details">×</button>
+      <div id="movie-detail-content"></div>
+    </dialog>
+
+    <dialog class="modal modal-seats" id="seats-dialog" aria-labelledby="seats-dialog-title">
+      <button class="modal-close" type="button" data-close="seats-dialog" aria-label="Close seat selection">×</button>
+      <div class="modal-content" id="seat-content"></div>
+    </dialog>
+
+    <dialog class="modal modal-auth" id="auth-dialog" aria-labelledby="auth-title">
+      <button class="modal-close" type="button" data-close="auth-dialog" aria-label="Close sign in">×</button>
+      <div class="auth-panel">
+        <p class="eyebrow eyebrow-dark">YOUR SEAT IS WAITING</p>
+        <h2 id="auth-title">Welcome <em>back.</em></h2>
+        <p class="auth-intro" id="auth-intro">Sign in to make your movie night official.</p>
+        <form id="auth-form">
+          <label class="form-label" id="name-field" hidden>
+            Your name
+            <input name="full_name" type="text" maxlength="100" autocomplete="name">
+          </label>
+          <label class="form-label">
+            Email address
+            <input name="email" type="email" maxlength="254" autocomplete="email" required>
+          </label>
+          <label class="form-label">
+            Password
+            <input name="password" type="password" maxlength="128" autocomplete="current-password" required>
+          </label>
+          <p class="form-hint" id="password-hint" hidden>Use at least 12 characters for your new account.</p>
+          <p class="form-error" id="auth-error" role="alert" hidden></p>
+          <button class="button button-primary button-wide" id="auth-submit" type="submit">Sign in</button>
+        </form>
+        <button class="text-button" id="auth-switch" type="button">New to CineBook? Create an account</button>
+      </div>
+    </dialog>
+
+    <dialog class="modal modal-bookings" id="bookings-dialog" aria-labelledby="bookings-title">
+      <button class="modal-close" type="button" data-close="bookings-dialog" aria-label="Close bookings">×</button>
+      <div class="modal-content">
+        <p class="eyebrow eyebrow-dark">YOUR PLANS</p>
+        <h2 id="bookings-title">Movie <em>nights.</em></h2>
+        <div class="booking-list" id="booking-list"></div>
+      </div>
+    </dialog>
+
+    <div class="toast" id="toast" role="status" aria-live="polite"></div>
+  </body>
+</html>

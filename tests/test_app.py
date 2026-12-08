@@ -1,0 +1,778 @@
+import hashlib
+from datetime import datetime, timedelta, timezone
+from uuid import uuid4
+
+import httpx
+import pytest
+from sqlalchemy import text
+
+from app import create_app
+from app.auth import roles_required
+from app.extensions import db
+from app.services.auth_service import AuthProviderRejected
+from app.services.tmdb_service import search_tmdb_movies
+
+
+@pytest.fixture
+def app():
+    application = create_app("app.config.TestingConfig")
+    with application.app_context():
+        db.session.execute(
+            text(
+                """
+                CREATE TABLE profiles (
+                    id TEXT PRIMARY KEY,
+                    role_code TEXT NOT NULL,
+                    full_name TEXT,
+                    phone TEXT,
+                    updated_at TIMESTAMP
+                )
+                """
+            )
+        )
+        db.session.execute(
+            text(
+                """
+                CREATE TABLE auth_sessions (
+                    id INTEGER PRIMARY KEY,
+                    profile_id TEXT NOT NULL,
+                    token_hash TEXT NOT NULL UNIQUE,
+                    expires_at TIMESTAMP NOT NULL,
+                    revoked_at TIMESTAMP,
+                    created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+                )
+                """
+            )
+        )
+        db.session.execute(
+            text(
+                """
+                CREATE TABLE movies (
+                    id TEXT PRIMARY KEY,
+                    tmdb_id INTEGER,
+                    title TEXT NOT NULL,
+                    slug TEXT NOT NULL UNIQUE,
+                    description TEXT NOT NULL DEFAULT '',
+                    poster_url TEXT,
+                    banner_url TEXT,
+                    trailer_url TEXT,
+                    duration_minutes INTEGER NOT NULL,
+                    release_date TEXT,
+                    certification TEXT,
+                    language TEXT NOT NULL,
+                    cast_and_crew TEXT NOT NULL DEFAULT '[]',
+                    metadata TEXT NOT NULL DEFAULT '{}',
+                    popularity_score NUMERIC NOT NULL DEFAULT 0,
+                    status TEXT NOT NULL
+                )
+                """
+            )
+        )
+        db.session.execute(
+            text(
+                "CREATE TABLE genres (id TEXT PRIMARY KEY, name TEXT UNIQUE)"
+            )
+        )
+        db.session.execute(
+            text(
+                """
+                CREATE TABLE movie_genres (
+                    movie_id TEXT NOT NULL,
+                    genre_id TEXT NOT NULL,
+                    PRIMARY KEY (movie_id, genre_id)
+                )
+                """
+            )
+        )
+        db.session.execute(
+            text(
+                """
+                CREATE TABLE theatres (
+                    id TEXT PRIMARY KEY,
+                    name TEXT NOT NULL DEFAULT 'Test Theatre',
+                    slug TEXT NOT NULL DEFAULT 'test-theatre',
+                    city TEXT NOT NULL,
+                    address TEXT NOT NULL DEFAULT 'Test Address',
+                    postal_code TEXT,
+                    timezone TEXT NOT NULL DEFAULT 'Asia/Kolkata',
+                    is_active BOOLEAN NOT NULL DEFAULT true
+                )
+                """
+            )
+        )
+        db.session.execute(
+            text(
+                """
+                CREATE TABLE screens (
+                    id TEXT PRIMARY KEY,
+                    theatre_id TEXT NOT NULL,
+                    name TEXT NOT NULL,
+                    screen_number INTEGER NOT NULL,
+                    UNIQUE (theatre_id, screen_number)
+                )
+                """
+            )
+        )
+        db.session.execute(
+            text(
+                """
+                CREATE TABLE seat_categories (
+                    id TEXT PRIMARY KEY,
+                    name TEXT NOT NULL UNIQUE,
+                    price_multiplier NUMERIC NOT NULL
+                )
+                """
+            )
+        )
+        db.session.execute(
+            text(
+                """
+                CREATE TABLE seats (
+                    id TEXT PRIMARY KEY,
+                    screen_id TEXT NOT NULL,
+                    row_label TEXT NOT NULL,
+                    seat_number INTEGER NOT NULL,
+                    seat_label TEXT NOT NULL,
+                    category_id TEXT NOT NULL,
+                    is_accessible BOOLEAN NOT NULL DEFAULT false,
+                    is_active BOOLEAN NOT NULL DEFAULT true,
+                    UNIQUE (screen_id, row_label, seat_number)
+                )
+                """
+            )
+        )
+        db.session.execute(
+            text(
+                """
+                CREATE TABLE shows (
+                    id TEXT PRIMARY KEY,
+                    movie_id TEXT NOT NULL,
+                    theatre_id TEXT NOT NULL,
+                    screen_id TEXT NOT NULL,
+                    status TEXT NOT NULL DEFAULT 'SCHEDULED',
+                    starts_at TIMESTAMP NOT NULL,
+                    ends_at TIMESTAMP NOT NULL
+                )
+                """
+            )
+        )
+        db.session.execute(
+            text(
+                """
+                CREATE TABLE show_seats (
+                    id INTEGER PRIMARY KEY,
+                    show_id TEXT NOT NULL,
+                    screen_id TEXT NOT NULL,
+                    seat_id TEXT NOT NULL,
+                    status TEXT NOT NULL DEFAULT 'AVAILABLE',
+                    price NUMERIC NOT NULL
+                )
+                """
+            )
+        )
+        db.session.execute(
+            text(
+                """
+                INSERT INTO seat_categories (id, name, price_multiplier)
+                VALUES
+                    (:regular_id, 'Regular', 1.0),
+                    (:premium_id, 'Premium', 1.25),
+                    (:recliner_id, 'Recliner', 1.75),
+                    (:vip_id, 'VIP', 2.0)
+                """
+            ),
+            {
+                "regular_id": str(uuid4()),
+                "premium_id": str(uuid4()),
+                "recliner_id": str(uuid4()),
+                "vip_id": str(uuid4()),
+            },
+        )
+        db.session.commit()
+    return application
+
+
+def test_health_endpoint(app):
+    response = app.test_client().get("/health")
+
+    assert response.status_code == 200
+    assert response.get_json() == {"service": "cinebook", "status": "ok"}
+
+
+def test_readiness_endpoint_checks_database(app):
+    response = app.test_client().get("/ready")
+
+    assert response.status_code == 200
+    assert response.get_json() == {
+        "dependency": "database",
+        "status": "ready",
+    }
+
+
+def test_app_requires_secret_key(monkeypatch):
+    monkeypatch.setenv("SECRET_KEY", "")
+
+    with pytest.raises(RuntimeError, match="SECRET_KEY is required"):
+        create_app({"SECRET_KEY": None})
+
+
+def test_production_cookies_are_secure(monkeypatch):
+    monkeypatch.setenv("SECRET_KEY", "test-secret")
+    monkeypatch.setenv("CINEBOOK_ENV", "production")
+    app = create_app({"SQLALCHEMY_DATABASE_URI": "sqlite://"})
+
+    assert app.config["SESSION_COOKIE_SECURE"] is True
+    assert app.config["SESSION_COOKIE_HTTPONLY"] is True
+    assert app.config["SESSION_COOKIE_SAMESITE"] == "Lax"
+
+
+def test_unknown_environment_is_rejected(monkeypatch):
+    monkeypatch.setenv("CINEBOOK_ENV", "staging")
+
+    with pytest.raises(RuntimeError, match="CINEBOOK_ENV"):
+        create_app({"SECRET_KEY": "test-secret", "TESTING": True})
+
+
+def test_legacy_postgres_url_is_normalized(monkeypatch):
+    monkeypatch.setenv("SECRET_KEY", "test-secret")
+    monkeypatch.setenv(
+        "DATABASE_URL", "postgres://cinebook:secret@db.example.test/cinebook"
+    )
+    app = create_app({"TESTING": True})
+
+    assert app.config["SQLALCHEMY_DATABASE_URI"].startswith(
+        "postgresql+psycopg://"
+    )
+
+
+def test_registration_uses_supabase_without_creating_browser_session(
+    app, monkeypatch
+):
+    def fake_auth_request(endpoint, payload):
+        assert endpoint == "signup"
+        assert payload["email"] == "cinebook@example.com"
+        return {"user": {"id": str(uuid4())}}
+
+    monkeypatch.setattr(
+        "app.blueprints.auth.routes.supabase_auth_request", fake_auth_request
+    )
+    response = app.test_client().post(
+        "/auth/register",
+        json={
+            "email": "cinebook@example.com",
+            "password": "a-very-long-password",
+            "full_name": "CineBook Customer",
+        },
+    )
+
+    assert response.status_code == 202
+    assert response.get_json()["status"] == "registration_received"
+    assert "cinebook_auth=" not in response.headers.get("Set-Cookie", "")
+
+
+def test_login_creates_revocable_session_and_enforces_roles(app, monkeypatch):
+    user_id = str(uuid4())
+
+    def fake_auth_request(endpoint, payload):
+        assert endpoint == "token?grant_type=password"
+        return {
+            "access_token": "provider-token-must-not-reach-browser",
+            "user": {"id": user_id},
+        }
+
+    monkeypatch.setattr(
+        "app.blueprints.auth.routes.supabase_auth_request", fake_auth_request
+    )
+    with app.app_context():
+        db.session.execute(
+            text(
+                "INSERT INTO profiles (id, role_code, full_name) "
+                "VALUES (:id, 'CUSTOMER', 'Movie Fan')"
+            ),
+            {"id": user_id},
+        )
+        db.session.commit()
+
+    @app.get("/test/admin")
+    @roles_required("ADMIN")
+    def admin_only():
+        return {"status": "allowed"}
+
+    client = app.test_client()
+    login_response = client.post(
+        "/auth/login",
+        json={
+            "email": "cinebook@example.com",
+            "password": "short",
+        },
+    )
+
+    assert login_response.status_code == 200
+    assert "provider-token-must-not-reach-browser" not in login_response.headers.get(
+        "Set-Cookie", ""
+    )
+    assert "HttpOnly" in login_response.headers["Set-Cookie"]
+    assert client.get("/auth/me").get_json() == {
+        "full_name": "Movie Fan",
+        "id": user_id,
+        "role": "CUSTOMER",
+    }
+    assert client.get("/test/admin").status_code == 403
+    forbidden_update = client.patch(
+        "/auth/profile", json={"role_code": "ADMIN"}
+    )
+    assert forbidden_update.status_code == 400
+    profile_update = client.patch(
+        "/auth/profile",
+        json={"full_name": "Updated Fan", "phone": "+1 555 123 4567"},
+    )
+    assert profile_update.status_code == 200
+    assert profile_update.get_json()["role"] == "CUSTOMER"
+    assert client.get("/auth/me").get_json()["full_name"] == "Updated Fan"
+    assert client.post("/auth/logout").status_code == 200
+    assert client.get("/auth/me").status_code == 401
+
+
+def test_forgot_password_does_not_disclose_account_existence(app, monkeypatch):
+    def fake_auth_request(endpoint, payload):
+        assert endpoint == "recover"
+        raise AuthProviderRejected
+
+    monkeypatch.setattr(
+        "app.blueprints.auth.routes.supabase_auth_request", fake_auth_request
+    )
+    response = app.test_client().post(
+        "/auth/forgot-password",
+        json={"email": "cinebook@example.com"},
+    )
+
+    assert response.status_code == 202
+    assert response.get_json()["status"] == "recovery_requested"
+
+
+def test_auth_post_requires_csrf_token(monkeypatch):
+    monkeypatch.setenv("CINEBOOK_ENV", "development")
+    monkeypatch.setenv("SECRET_KEY", "test-secret")
+    app = create_app({"SQLALCHEMY_DATABASE_URI": "sqlite://"})
+    client = app.test_client()
+
+    assert client.post("/auth/logout").status_code == 400
+
+    token_response = client.get("/csrf")
+    response = client.post(
+        "/auth/logout",
+        headers={"X-CSRFToken": token_response.get_json()["csrf_token"]},
+    )
+    assert response.status_code == 200
+
+
+def test_movie_search_filters_and_paginates(app):
+    movie_ids = [str(uuid4()) for _ in range(4)]
+    genre_ids = {name: str(uuid4()) for name in ("Sci-Fi", "Fantasy")}
+    with app.app_context():
+        db.session.execute(
+            text(
+                """
+                INSERT INTO movies
+                    (id, title, slug, duration_minutes, release_date,
+                     language, popularity_score, status)
+                VALUES
+                    (:one, 'Star Wars', 'star-wars', 120, '2026-03-01',
+                     'English', 9.0, 'NOW_SHOWING'),
+                    (:two, 'Stardust', 'stardust', 110, '2026-02-01',
+                     'English', 8.0, 'UPCOMING'),
+                    (:three, 'Star Bharat', 'star-bharat', 100, '2026-01-01',
+                     'Hindi', 7.0, 'UPCOMING'),
+                    (:four, 'Hidden Star', 'hidden-star', 100, '2026-04-01',
+                     'English', 10.0, 'DRAFT')
+                """
+            ),
+            dict(zip(("one", "two", "three", "four"), movie_ids, strict=True)),
+        )
+        db.session.execute(
+            text("INSERT INTO genres (id, name) VALUES (:id, :name)"),
+            [{"id": genre_id, "name": name} for name, genre_id in genre_ids.items()],
+        )
+        db.session.execute(
+            text(
+                """
+                INSERT INTO movie_genres (movie_id, genre_id)
+                VALUES (:movie_id, :genre_id)
+                """
+            ),
+            [
+                {"movie_id": movie_ids[0], "genre_id": genre_ids["Sci-Fi"]},
+                {"movie_id": movie_ids[1], "genre_id": genre_ids["Fantasy"]},
+                {"movie_id": movie_ids[2], "genre_id": genre_ids["Sci-Fi"]},
+                {"movie_id": movie_ids[3], "genre_id": genre_ids["Sci-Fi"]},
+            ],
+        )
+        db.session.commit()
+
+    client = app.test_client()
+    filtered = client.get(
+        "/movies?q=star&genre=sci-fi&language=english"
+    ).get_json()
+    assert filtered["total"] == 1
+    assert filtered["results"][0]["id"] == movie_ids[0]
+    assert filtered["results"][0]["genres"] == ["Sci-Fi"]
+
+    page = client.get("/movies?sort=release_date&per_page=1&page=2").get_json()
+    assert page["total"] == 3
+    assert page["pages"] == 3
+    assert len(page["results"]) == 1
+    assert page["results"][0]["id"] == movie_ids[1]
+
+    popular = client.get("/movies?sort=popularity").get_json()
+    assert [movie["id"] for movie in popular["results"]] == movie_ids[:3]
+    assert client.get(f"/movies/{movie_ids[0]}").status_code == 200
+    assert client.get(f"/movies/{movie_ids[3]}").status_code == 404
+    assert client.get("/movies?sort=unknown").status_code == 400
+
+
+def test_movie_location_filter_requires_a_future_scheduled_show(app):
+    movie_id, theatre_id, screen_id = (
+        str(uuid4()),
+        str(uuid4()),
+        str(uuid4()),
+    )
+    with app.app_context():
+        db.session.execute(
+            text(
+                """
+                INSERT INTO movies
+                    (id, title, slug, duration_minutes, language, status)
+                VALUES (:id, 'City Movie', 'city-movie', 100, 'English',
+                        'NOW_SHOWING')
+                """
+            ),
+            {"id": movie_id},
+        )
+        db.session.execute(
+            text(
+                "INSERT INTO theatres (id, city, is_active) "
+                "VALUES (:id, 'Mumbai', true)"
+            ),
+            {"id": theatre_id},
+        )
+        db.session.execute(
+            text(
+                """
+                INSERT INTO screens (id, theatre_id, name, screen_number)
+                VALUES (:id, :theatre_id, 'Screen 1', 1)
+                """
+            ),
+            {"id": screen_id, "theatre_id": theatre_id},
+        )
+        db.session.execute(
+            text(
+                """
+                INSERT INTO shows
+                    (id, movie_id, theatre_id, screen_id, status,
+                     starts_at, ends_at)
+                VALUES
+                    (:id, :movie_id, :theatre_id, :screen_id, 'SCHEDULED',
+                     '2030-01-01 10:00:00', '2030-01-01 12:00:00')
+                """
+            ),
+            {
+                "id": str(uuid4()),
+                "movie_id": movie_id,
+                "theatre_id": theatre_id,
+                "screen_id": screen_id,
+            },
+        )
+        db.session.commit()
+
+    result = app.test_client().get("/movies?city=mumbai").get_json()
+    assert result["total"] == 1
+    assert result["results"][0]["id"] == movie_id
+
+
+def test_tmdb_search_requires_admin_and_includes_attribution(app, monkeypatch):
+    profile_id = str(uuid4())
+    raw_token = "server-generated-session-token"
+    with app.app_context():
+        db.session.execute(
+            text(
+                "INSERT INTO profiles (id, role_code, full_name) "
+                "VALUES (:id, 'CUSTOMER', 'Movie Fan')"
+            ),
+            {"id": profile_id},
+        )
+        db.session.execute(
+            text(
+                """
+                INSERT INTO auth_sessions (profile_id, token_hash, expires_at)
+                VALUES (:profile_id, :token_hash, :expires_at)
+                """
+            ),
+            {
+                "profile_id": profile_id,
+                "token_hash": hashlib.sha256(raw_token.encode()).hexdigest(),
+                "expires_at": (
+                    datetime.now(timezone.utc) + timedelta(minutes=5)
+                ).isoformat(),
+            },
+        )
+        db.session.commit()
+
+    def fake_tmdb_search(query):
+        assert query == "Interstellar"
+        return [{"tmdb_id": 42, "title": "Interstellar"}]
+
+    monkeypatch.setattr(
+        "app.blueprints.movies.routes.search_tmdb_movies", fake_tmdb_search
+    )
+    client = app.test_client()
+    client.set_cookie("cinebook_auth", raw_token)
+    assert client.get("/movies/tmdb/search?q=Interstellar").status_code == 403
+
+    with app.app_context():
+        db.session.execute(
+            text("UPDATE profiles SET role_code = 'ADMIN' WHERE id = :id"),
+            {"id": profile_id},
+        )
+        db.session.commit()
+
+    response = client.get("/movies/tmdb/search?q=Interstellar")
+    assert response.status_code == 200
+    assert response.get_json()["source"] == "TMDB"
+    assert "not endorsed or certified by TMDB" in response.get_json()[
+        "attribution"
+    ]
+
+
+def test_tmdb_service_keeps_token_in_header_and_normalizes_results(
+    app, monkeypatch
+):
+    app.config["TMDB_ACCESS_TOKEN"] = "private-tmdb-token"
+    captured = {}
+
+    def fake_get(url, *, headers, params, timeout):
+        captured.update(url=url, headers=headers, params=params, timeout=timeout)
+        return httpx.Response(
+            200,
+            json={
+                "results": [
+                    {
+                        "id": 123,
+                        "title": "CineBook Film",
+                        "poster_path": "/poster.jpg",
+                        "backdrop_path": "/backdrop.jpg",
+                        "release_date": "2026-01-02",
+                    }
+                ]
+            },
+        )
+
+    monkeypatch.setattr("app.services.tmdb_service.httpx.get", fake_get)
+    with app.app_context():
+        results = search_tmdb_movies("CineBook Film")
+
+    assert captured["url"] == "https://api.themoviedb.org/3/search/movie"
+    assert captured["headers"]["Authorization"] == "Bearer private-tmdb-token"
+    assert "private-tmdb-token" not in captured["url"]
+    assert results[0]["tmdb_id"] == 123
+    assert results[0]["poster_url"].endswith("/w500/poster.jpg")
+
+
+def _login_as_test_user(app, client, role):
+    profile_id = str(uuid4())
+    raw_token = f"session-{profile_id}"
+    with app.app_context():
+        db.session.execute(
+            text(
+                """
+                INSERT INTO profiles (id, role_code, full_name)
+                VALUES (:id, :role, 'Test User')
+                """
+            ),
+            {"id": profile_id, "role": role},
+        )
+        db.session.execute(
+            text(
+                """
+                INSERT INTO auth_sessions (profile_id, token_hash, expires_at)
+                VALUES (:profile_id, :token_hash, :expires_at)
+                """
+            ),
+            {
+                "profile_id": profile_id,
+                "token_hash": hashlib.sha256(raw_token.encode()).hexdigest(),
+                "expires_at": (
+                    datetime.now(timezone.utc) + timedelta(minutes=5)
+                ).isoformat(),
+            },
+        )
+        db.session.commit()
+    client.set_cookie("cinebook_auth", raw_token)
+    return profile_id
+
+
+def test_admin_can_create_theatre_screen_and_priced_show_atomically(app):
+    movie_id = str(uuid4())
+    with app.app_context():
+        db.session.execute(
+            text(
+                """
+                INSERT INTO movies
+                    (id, title, slug, duration_minutes, language, status)
+                VALUES (:id, 'Scheduled Film', 'scheduled-film', 100,
+                        'English', 'NOW_SHOWING')
+                """
+            ),
+            {"id": movie_id},
+        )
+        db.session.commit()
+
+    client = app.test_client()
+    _login_as_test_user(app, client, "ADMIN")
+
+    theatre_response = client.post(
+        "/admin/theatres",
+        json={
+            "name": "Central Cinema",
+            "city": "Mumbai",
+            "address": "1 Film Street",
+        },
+    )
+    assert theatre_response.status_code == 201
+    theatre_id = theatre_response.get_json()["id"]
+
+    screen_response = client.post(
+        f"/admin/theatres/{theatre_id}/screens",
+        json={
+            "name": "Screen 1",
+            "screen_number": 1,
+            "seats": [
+                {"row_label": "A", "seat_number": 1, "category": "Regular"},
+                {"row_label": "A", "seat_number": 2, "category": "Premium"},
+            ],
+        },
+    )
+    assert screen_response.status_code == 201
+    screen_id = screen_response.get_json()["id"]
+
+    starts_at = (datetime.now(timezone.utc) + timedelta(days=5)).replace(
+        microsecond=0
+    )
+    ends_at = starts_at + timedelta(hours=2)
+    payload = {
+        "movie_id": movie_id,
+        "theatre_id": theatre_id,
+        "screen_id": screen_id,
+        "starts_at": starts_at.isoformat(),
+        "ends_at": ends_at.isoformat(),
+        "base_price": "200.00",
+    }
+    show_response = client.post("/admin/shows", json=payload)
+    assert show_response.status_code == 201
+    assert show_response.get_json()["seat_count"] == 2
+    show_id = show_response.get_json()["id"]
+
+    with app.app_context():
+        prices = db.session.execute(
+            text(
+                "SELECT price FROM show_seats WHERE show_id = :show_id "
+                "ORDER BY price"
+            ),
+            {"show_id": show_id},
+        ).scalars().all()
+    assert [float(price) for price in prices] == [200.0, 250.0]
+
+    assert client.post("/admin/shows", json=payload).status_code == 409
+
+
+def test_public_theatre_and_show_browsing_filters(app):
+    movie_id, theatre_id, screen_id = (
+        str(uuid4()),
+        str(uuid4()),
+        str(uuid4()),
+    )
+    show_id = str(uuid4())
+    starts_at = (datetime.now(timezone.utc) + timedelta(days=3)).replace(
+        microsecond=0
+    )
+    with app.app_context():
+        db.session.execute(
+            text(
+                """
+                INSERT INTO movies
+                    (id, title, slug, duration_minutes, language, status)
+                VALUES (:id, 'Screening Film', 'screening-film', 100,
+                        'English', 'NOW_SHOWING')
+                """
+            ),
+            {"id": movie_id},
+        )
+        db.session.execute(
+            text(
+                """
+                INSERT INTO theatres (id, name, slug, city, address, is_active)
+                VALUES (:id, 'Riverside Cinema', 'riverside-mumbai',
+                        'Mumbai', '2 River Road', true)
+                """
+            ),
+            {"id": theatre_id},
+        )
+        db.session.execute(
+            text(
+                """
+                INSERT INTO screens (id, theatre_id, name, screen_number)
+                VALUES (:id, :theatre_id, 'Hall 2', 2)
+                """
+            ),
+            {"id": screen_id, "theatre_id": theatre_id},
+        )
+        db.session.execute(
+            text(
+                """
+                INSERT INTO shows
+                    (id, movie_id, theatre_id, screen_id, starts_at, ends_at,
+                     status)
+                VALUES (:id, :movie_id, :theatre_id, :screen_id,
+                        :starts_at, :ends_at, 'SCHEDULED')
+                """
+            ),
+            {
+                "id": show_id,
+                "movie_id": movie_id,
+                "theatre_id": theatre_id,
+                "screen_id": screen_id,
+                "starts_at": starts_at.isoformat(),
+                "ends_at": (starts_at + timedelta(hours=2)).isoformat(),
+            },
+        )
+        db.session.commit()
+
+    client = app.test_client()
+    theatres = client.get("/theatres?city=mumbai").get_json()["results"]
+    assert len(theatres) == 1
+    assert theatres[0]["id"] == theatre_id
+
+    theatre = client.get(f"/theatres/{theatre_id}").get_json()
+    assert theatre["screens"][0]["screen_number"] == 2
+
+    showtimes = client.get(
+        f"/shows?movie_id={movie_id}&city=Mumbai&date={starts_at.date().isoformat()}"
+    ).get_json()
+    assert showtimes["total"] == 1
+    assert showtimes["results"][0]["id"] == show_id
+    assert client.get(f"/shows/{show_id}").status_code == 200
+    assert client.get("/shows?date=not-a-date").status_code == 400
+
+
+def test_customer_cannot_manage_theatres_or_schedule_shows(app):
+    client = app.test_client()
+    _login_as_test_user(app, client, "CUSTOMER")
+
+    response = client.post(
+        "/admin/theatres",
+        json={
+            "name": "Unauthorized Cinema",
+            "city": "Mumbai",
+            "address": "Address",
+        },
+    )
+    assert response.status_code == 403

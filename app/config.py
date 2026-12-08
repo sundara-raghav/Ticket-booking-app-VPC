@@ -1,0 +1,40 @@
+class BaseConfig:
+    SECRET_KEY = None
+    CINEBOOK_ENV = "development"
+    SUPABASE_URL = None
+    SUPABASE_ANON_KEY = None
+    TMDB_ACCESS_TOKEN = None
+    SQLALCHEMY_DATABASE_URI = None
+    SQLALCHEMY_TRACK_MODIFICATIONS = False
+    SQLALCHEMY_ENGINE_OPTIONS = {"pool_pre_ping": True}
+    AUTH_SESSION_COOKIE_NAME = "cinebook_auth"
+    AUTH_SESSION_TTL_SECONDS = 43200
+    MAX_CONTENT_LENGTH = 16 * 1024
+    SESSION_COOKIE_HTTPONLY = True
+    SESSION_COOKIE_SAMESITE = "Lax"
+    SESSION_COOKIE_SECURE = True
+    WTF_CSRF_SSL_STRICT = True
+
+
+class DevelopmentConfig(BaseConfig):
+    DEBUG = True
+    SESSION_COOKIE_SECURE = False
+
+
+class TestingConfig(BaseConfig):
+    TESTING = True
+    SECRET_KEY = "test-only-secret-key"
+    SQLALCHEMY_DATABASE_URI = "sqlite://"
+    WTF_CSRF_ENABLED = False
+    SESSION_COOKIE_SECURE = False
+
+
+class ProductionConfig(BaseConfig):
+    DEBUG = False
+
+
+CONFIG_BY_ENV = {
+    "development": DevelopmentConfig,
+    "testing": TestingConfig,
+    "production": ProductionConfig,
+}

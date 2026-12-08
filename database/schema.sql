@@ -323,6 +323,8 @@ CREATE INDEX ix_show_seats_show_status
     ON public.show_seats (show_id, status);
 CREATE INDEX ix_seat_locks_expires_at
     ON public.seat_locks (expires_at);
+CREATE INDEX ix_seat_locks_owner_token
+    ON public.seat_locks (profile_id, lock_token_hash);
 CREATE INDEX ix_bookings_profile_created
     ON public.bookings (profile_id, created_at DESC);
 CREATE INDEX ix_bookings_status_expires_at

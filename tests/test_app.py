@@ -4,7 +4,7 @@ from uuid import uuid4
 
 import httpx
 import pytest
-from sqlalchemy import text
+from sqlalchemy import DateTime, bindparam, text
 
 from app import create_app
 from app.auth import roles_required
@@ -165,7 +165,22 @@ def app():
                     screen_id TEXT NOT NULL,
                     seat_id TEXT NOT NULL,
                     status TEXT NOT NULL DEFAULT 'AVAILABLE',
-                    price NUMERIC NOT NULL
+                    price NUMERIC NOT NULL,
+                    updated_at TIMESTAMP
+                )
+                """
+            )
+        )
+        db.session.execute(
+            text(
+                """
+                CREATE TABLE seat_locks (
+                    id INTEGER PRIMARY KEY,
+                    show_seat_id TEXT NOT NULL UNIQUE,
+                    profile_id TEXT NOT NULL,
+                    lock_token_hash TEXT NOT NULL,
+                    locked_at TIMESTAMP NOT NULL,
+                    expires_at TIMESTAMP NOT NULL
                 )
                 """
             )
@@ -776,3 +791,268 @@ def test_customer_cannot_manage_theatres_or_schedule_shows(app):
         },
     )
     assert response.status_code == 403
+
+
+def _seed_show_with_seats(app, seat_count=3):
+    movie_id, theatre_id, screen_id, show_id = (
+        str(uuid4()),
+        str(uuid4()),
+        str(uuid4()),
+        str(uuid4()),
+    )
+    with app.app_context():
+        db.session.execute(
+            text(
+                """
+                INSERT INTO movies
+                    (id, title, slug, duration_minutes, language, status)
+                VALUES (:id, 'Seat Lock Film', :slug, 100,
+                        'English', 'NOW_SHOWING')
+                """
+            ),
+            {"id": movie_id, "slug": f"seat-lock-{uuid4().hex}"},
+        )
+        db.session.execute(
+            text(
+                """
+                INSERT INTO theatres (id, city, is_active)
+                VALUES (:id, 'Mumbai', true)
+                """
+            ),
+            {"id": theatre_id},
+        )
+        db.session.execute(
+            text(
+                """
+                INSERT INTO screens (id, theatre_id, name, screen_number)
+                VALUES (:id, :theatre_id, 'Seat Lock Screen', 1)
+                """
+            ),
+            {"id": screen_id, "theatre_id": theatre_id},
+        )
+        regular_category = db.session.execute(
+            text(
+                "SELECT id FROM seat_categories WHERE name = 'Regular'"
+            )
+        ).scalar_one()
+        seat_ids = [str(uuid4()) for _ in range(seat_count)]
+        for seat_number, seat_id in enumerate(seat_ids, start=1):
+            db.session.execute(
+                text(
+                    """
+                    INSERT INTO seats
+                        (id, screen_id, row_label, seat_number, seat_label,
+                         category_id)
+                    VALUES (:id, :screen_id, 'A', :number, :label, :category_id)
+                    """
+                ),
+                {
+                    "id": seat_id,
+                    "screen_id": screen_id,
+                    "number": seat_number,
+                    "label": f"A{seat_number}",
+                    "category_id": regular_category,
+                },
+            )
+        starts_at = datetime.now(timezone.utc) + timedelta(days=4)
+        db.session.execute(
+            text(
+                """
+                INSERT INTO shows
+                    (id, movie_id, theatre_id, screen_id, starts_at, ends_at,
+                     status)
+                VALUES (:id, :movie_id, :theatre_id, :screen_id,
+                        :starts_at, :ends_at, 'SCHEDULED')
+                """
+            ),
+            {
+                "id": show_id,
+                "movie_id": movie_id,
+                "theatre_id": theatre_id,
+                "screen_id": screen_id,
+                "starts_at": starts_at.isoformat(),
+                "ends_at": (starts_at + timedelta(hours=2)).isoformat(),
+            },
+        )
+        show_seat_ids = []
+        for seat_id in seat_ids:
+            result = db.session.execute(
+                text(
+                    """
+                    INSERT INTO show_seats
+                        (show_id, screen_id, seat_id, status, price)
+                    VALUES (:show_id, :screen_id, :seat_id, 'AVAILABLE', 200)
+                    """
+                ),
+                {
+                    "show_id": show_id,
+                    "screen_id": screen_id,
+                    "seat_id": seat_id,
+                },
+            )
+            show_seat_ids.append(result.lastrowid)
+        db.session.commit()
+    return show_id, seat_ids, show_seat_ids
+
+
+def test_seat_map_locking_ownership_atomicity_and_release(app):
+    show_id, seat_ids, show_seat_ids = _seed_show_with_seats(app)
+    first_client = app.test_client()
+    second_client = app.test_client()
+    first_profile_id = _login_as_test_user(app, first_client, "CUSTOMER")
+    second_profile_id = _login_as_test_user(app, second_client, "CUSTOMER")
+
+    anonymous_map = app.test_client().get(f"/shows/{show_id}/seats")
+    assert anonymous_map.status_code == 200
+    assert anonymous_map.headers["Cache-Control"] == "no-store"
+    assert len(anonymous_map.get_json()["seats"]) == 3
+    assert (
+        app.test_client().post(
+            f"/shows/{show_id}/locks", json={"seat_ids": [seat_ids[0]]}
+        ).status_code
+        == 401
+    )
+
+    first_lock = first_client.post(
+        f"/shows/{show_id}/locks",
+        json={"seat_ids": [seat_ids[0]]},
+    )
+    assert first_lock.status_code == 201
+    token = first_lock.get_json()["lock_token"]
+    assert first_lock.get_json()["seats"][0]["seat_id"] == seat_ids[0]
+
+    with app.app_context():
+        stored_hash = db.session.execute(
+            text(
+                "SELECT lock_token_hash FROM seat_locks "
+                "WHERE show_seat_id = :id"
+            ),
+            {"id": show_seat_ids[0]},
+        ).scalar_one()
+        assert stored_hash == hashlib.sha256(token.encode()).hexdigest()
+        assert stored_hash != token
+
+    visible_map = first_client.get(f"/shows/{show_id}/seats").get_json()
+    first_seat = visible_map["seats"][0]
+    assert first_seat["status"] == "LOCKED"
+    assert first_seat["locked_by_current_user"] is True
+    assert first_seat["lock_expires_at"] is not None
+
+    overlapping_lock = second_client.post(
+        f"/shows/{show_id}/locks",
+        json={"seat_ids": seat_ids[:2]},
+    )
+    assert overlapping_lock.status_code == 409
+    after_conflict = second_client.get(f"/shows/{show_id}/seats").get_json()
+    assert [seat["status"] for seat in after_conflict["seats"]] == [
+        "LOCKED",
+        "AVAILABLE",
+        "AVAILABLE",
+    ]
+
+    wrong_owner_release = second_client.delete(
+        f"/shows/{show_id}/locks",
+        json={"lock_token": token},
+    )
+    assert wrong_owner_release.status_code == 404
+
+    release = first_client.delete(
+        f"/shows/{show_id}/locks",
+        json={"lock_token": token},
+    )
+    assert release.status_code == 200
+    assert release.get_json()["seat_ids"] == [seat_ids[0]]
+    assert first_client.get(f"/shows/{show_id}/seats").get_json()["seats"][
+        0
+    ]["status"] == "AVAILABLE"
+
+    second_lock = second_client.post(
+        f"/shows/{show_id}/locks",
+        json={"seat_ids": seat_ids[:2]},
+    )
+    assert second_lock.status_code == 201
+    released = second_client.delete(
+        f"/shows/{show_id}/locks",
+        json={"lock_token": second_lock.get_json()["lock_token"]},
+    )
+    assert released.status_code == 200
+
+    assert first_profile_id != second_profile_id
+
+
+def test_expired_seat_locks_are_cleaned_during_seat_map_read(app):
+    show_id, seat_ids, show_seat_ids = _seed_show_with_seats(app, seat_count=1)
+    profile_id = str(uuid4())
+    old_token_hash = hashlib.sha256(b"expired-token").hexdigest()
+    expired_at = datetime.now(timezone.utc) - timedelta(minutes=1)
+    with app.app_context():
+        db.session.execute(
+            text(
+                """
+                INSERT INTO profiles (id, role_code, full_name)
+                VALUES (:id, 'CUSTOMER', 'Expired Lock User')
+                """
+            ),
+            {"id": profile_id},
+        )
+        db.session.execute(
+            text(
+                """
+                INSERT INTO seat_locks
+                    (show_seat_id, profile_id, lock_token_hash,
+                     locked_at, expires_at)
+                VALUES (:show_seat_id, :profile_id, :token_hash,
+                        :locked_at, :expires_at)
+                """
+            ).bindparams(
+                bindparam("locked_at", type_=DateTime(timezone=True)),
+                bindparam("expires_at", type_=DateTime(timezone=True)),
+            ),
+            {
+                "show_seat_id": show_seat_ids[0],
+                "profile_id": profile_id,
+                "token_hash": old_token_hash,
+                "locked_at": expired_at - timedelta(minutes=5),
+                "expires_at": expired_at,
+            },
+        )
+        db.session.execute(
+            text("UPDATE show_seats SET status = 'LOCKED' WHERE id = :id"),
+            {"id": show_seat_ids[0]},
+        )
+        db.session.commit()
+
+    seat = app.test_client().get(f"/shows/{show_id}/seats").get_json()[
+        "seats"
+    ][0]
+    assert seat["seat_id"] == seat_ids[0]
+    assert seat["status"] == "AVAILABLE"
+    cleanup_result = app.test_cli_runner().invoke(args=["cleanup-seat-locks"])
+    assert cleanup_result.exit_code == 0
+    assert "Expired seat locks cleaned: 0" in cleanup_result.output
+
+    with app.app_context():
+        remaining_locks = db.session.execute(
+            text("SELECT COUNT(*) FROM seat_locks")
+        ).scalar_one()
+    assert remaining_locks == 0
+
+
+def test_seat_lock_rejects_duplicate_and_unknown_seat_ids(app):
+    show_id, seat_ids, _ = _seed_show_with_seats(app, seat_count=1)
+    client = app.test_client()
+    _login_as_test_user(app, client, "CUSTOMER")
+
+    duplicate = client.post(
+        f"/shows/{show_id}/locks",
+        json={"seat_ids": [seat_ids[0], seat_ids[0]]},
+    )
+    assert duplicate.status_code == 400
+    assert duplicate.get_json()["error"] == "duplicate_seat_selection"
+
+    unknown = client.post(
+        f"/shows/{show_id}/locks",
+        json={"seat_ids": [str(uuid4())]},
+    )
+    assert unknown.status_code == 400
+    assert unknown.get_json()["error"] == "seat_not_found_for_show"

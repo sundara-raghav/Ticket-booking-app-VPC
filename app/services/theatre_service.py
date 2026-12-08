@@ -60,7 +60,7 @@ def get_theatre(theatre_id):
             FROM theatres
             WHERE id = :theatre_id AND is_active
             """
-        ).        bindparams(uuid_bind("theatre_id")),
+        ).bindparams(uuid_bind("theatre_id")),
         {"theatre_id": database_uuid(theatre_id)},
     ).mappings().one_or_none()
     if theatre is None:

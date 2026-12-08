@@ -14,6 +14,7 @@ def create_app(
     load_dotenv()
 
     from .config import CONFIG_BY_ENV
+    from .services.seat_lock_service import cleanup_expired_seat_locks
 
     app = Flask(__name__, instance_relative_config=True)
     environment = os.getenv("CINEBOOK_ENV", "development").lower()
@@ -79,4 +80,10 @@ def create_app(
     app.register_blueprint(movies_bp)
     app.register_blueprint(shows_bp)
     app.register_blueprint(theatres_bp)
+
+    @app.cli.command("cleanup-seat-locks")
+    def cleanup_seat_locks_command():
+        cleaned = cleanup_expired_seat_locks()
+        print(f"Expired seat locks cleaned: {cleaned}")
+
     return app

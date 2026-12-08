@@ -118,6 +118,24 @@ applying each category's price multiplier. Screen-time overlaps are rejected;
 the screen row is locked while scheduling to serialize competing schedules.
 All management endpoints require an authenticated `ADMIN` role and CSRF.
 
+### Seat availability and temporary locks
+
+`GET /shows/<show-uuid>/seats` returns the row-wise inventory, category, price,
+and `AVAILABLE`, `LOCKED`, `BOOKED`, or `UNAVAILABLE` status. Authenticated
+users can temporarily lock up to 10 seats atomically with
+`POST /shows/<show-uuid>/locks` and release that lock group with
+`DELETE /shows/<show-uuid>/locks`. Include the returned `lock_token` in the
+release request body. Lock tokens are returned only once; the database stores
+their SHA-256 hashes, and only the owning profile can release them. Locks
+expire after five minutes by default.
+
+PostgreSQL row locks serialize competing selections, and a unique constraint
+on each show-seat lock prevents duplicate claims. The service validates the
+entire requested group before saving any lock. Expired locks are cleaned during
+seat-map reads and new lock attempts; run `flask --app wsgi cleanup-seat-locks`
+periodically as an additional cleanup task after applying database migrations.
+Seat availability never depends on browser-side checks.
+
 ### Run the application
 
 With `.env` configured, start the development server:

@@ -5,8 +5,10 @@ const state = {
   user: null,
   csrfToken: null,
   authMode: "login",
+  razorpayScriptPromise: null,
   currentMovie: null,
   currentShow: null,
+  bookingId: null,
   seatSelection: new Set(),
   lockToken: null,
   toastTimeout: null,
@@ -198,6 +200,7 @@ function renderMovieDetails(movie, shows) {
   const detail = byId("movie-detail-content");
   detail.innerHTML = `
     <section class="movie-detail-hero">
+      ${banner ? `<img class="movie-detail-background" src="${escapeHtml(banner)}" alt="" loading="lazy">` : ""}
       <h2 id="${titleId}">${escapeHtml(movie.title)}</h2>
     </section>
     <div class="movie-detail-body">
@@ -210,9 +213,9 @@ function renderMovieDetails(movie, shows) {
       </div>
       <div class="showtime-list">${shows.length ? shows.map(showtimeCard).join("") : '<p class="empty-shows">No upcoming showtimes found. Try a different city or check back soon.</p>'}</div>
     </div>`;
-  if (banner) {
-    detail.querySelector(".movie-detail-hero").style.backgroundImage =
-      `linear-gradient(90deg,#111e,#1114),url("${banner.replaceAll('"', "%22")}")`;
+  const detailBackground = detail.querySelector(".movie-detail-background");
+  if (detailBackground) {
+    detailBackground.addEventListener("error", () => detailBackground.remove(), { once: true });
   }
   detail.querySelectorAll("[data-show-id]").forEach((button) => {
     button.addEventListener("click", () => {
@@ -300,7 +303,7 @@ function updateSeatSummary() {
   byId("seat-total").innerHTML = `Tickets<strong>${money(total)}</strong>`;
   const action = byId("seat-action");
   if (state.lockToken) {
-    action.textContent = `Confirm booking · ${money(total)}`;
+    action.textContent = `Pay securely · ${money(total)}`;
     action.disabled = false;
   } else {
     action.textContent = state.seatSelection.size
@@ -333,6 +336,7 @@ async function openSeatPicker(show) {
   state.currentShow = show;
   state.seatSelection = new Set();
   state.lockToken = null;
+  state.bookingId = null;
   byId("movie-dialog").close();
   try {
     const data = await request(`/shows/${encodeURIComponent(show.id)}/seats`);
@@ -365,17 +369,17 @@ async function handleSeatAction() {
       showToast("Seats held for you. Finish your booking before the hold expires.");
       return;
     }
-    const booking = await request("/bookings", {
-      method: "POST",
-      body: JSON.stringify({
-        show_id: state.currentShow.id,
-        lock_token: state.lockToken,
-      }),
-    });
-    byId("seats-dialog").close();
-    showToast(`Pending booking ${booking.booking_code} · ${money(booking.total)}.`);
-    state.lockToken = null;
-    state.seatSelection.clear();
+    if (!state.bookingId) {
+      const booking = await request("/bookings", {
+        method: "POST",
+        body: JSON.stringify({
+          show_id: state.currentShow.id,
+          lock_token: state.lockToken,
+        }),
+      });
+      state.bookingId = booking.id;
+    }
+    await openPaymentCheckout();
   } catch (error) {
     showToast(displayError(error), true);
     if (["seat_lock_invalid_or_expired", "seats_unavailable"].includes(error.message)) {
@@ -386,6 +390,86 @@ async function handleSeatAction() {
   } finally {
     if (byId("seats-dialog").open) button.disabled = false;
   }
+}
+
+async function openPaymentCheckout() {
+  await startPaymentCheckout(state.bookingId, state.currentMovie?.title);
+}
+
+async function startPaymentCheckout(bookingId, title) {
+  await loadRazorpay();
+  if (typeof window.Razorpay !== "function") {
+    throw new Error("Secure checkout is unavailable. Please try again shortly.");
+  }
+  const order = await request(
+    `/payments/bookings/${encodeURIComponent(bookingId)}/order`,
+    { method: "POST", body: "{}" },
+  );
+  const checkout = new window.Razorpay({
+    key: order.key_id,
+    amount: order.amount,
+    currency: order.currency,
+    name: "CineBook",
+    description: title || "Movie tickets",
+    order_id: order.order_id,
+    theme: { color: "#f1b94c" },
+    handler: async (result) => {
+      try {
+        const verification = await request(
+          `/payments/bookings/${encodeURIComponent(order.booking_id)}/verify`,
+          {
+            method: "POST",
+            body: JSON.stringify({
+              order_id: result.razorpay_order_id,
+              payment_id: result.razorpay_payment_id,
+              signature: result.razorpay_signature,
+            }),
+          },
+        );
+        byId("seats-dialog").close();
+        if (byId("bookings-dialog").open) byId("bookings-dialog").close();
+        state.lockToken = null;
+        state.seatSelection.clear();
+        state.bookingId = null;
+        showToast(`Booking ${verification.booking.booking_code} confirmed. Enjoy the show!`);
+      } catch (error) {
+        showToast(displayError(error), true);
+      }
+    },
+    modal: {
+      ondismiss: () => showToast("Checkout closed. Your seats remain held until the timer expires."),
+    },
+  });
+  checkout.on("payment.failed", (result) => {
+    showToast(
+      result.error?.description || "Payment was not completed. You can try again from My bookings.",
+      true,
+    );
+  });
+  checkout.open();
+}
+
+function loadRazorpay() {
+  if (typeof window.Razorpay === "function") return Promise.resolve();
+  if (!state.razorpayScriptPromise) {
+    state.razorpayScriptPromise = new Promise((resolve, reject) => {
+      const script = document.createElement("script");
+      script.src = "https://checkout.razorpay.com/v1/checkout.js";
+      script.async = true;
+      script.dataset.razorpayCheckout = "true";
+      script.onload = () => {
+        if (typeof window.Razorpay === "function") resolve();
+        else reject(new Error("Secure checkout is unavailable. Please try again shortly."));
+      };
+      script.onerror = () => reject(new Error("Secure checkout is unavailable. Please try again shortly."));
+      document.head.append(script);
+    }).catch((error) => {
+      state.razorpayScriptPromise = null;
+      document.querySelector('script[data-razorpay-checkout]')?.remove();
+      throw error;
+    });
+  }
+  return state.razorpayScriptPromise;
 }
 
 function openAuth(mode = "login") {
@@ -484,6 +568,7 @@ async function logout() {
 function bookingCard(booking) {
   const seatNames = (booking.seats || []).map((seat) => seat.seat_label).join(", ");
   const canCancel = booking.status === "PENDING";
+  const canPay = ["PENDING", "PAYMENT_PENDING"].includes(booking.status);
   return `
     <article class="booking-card">
       <div class="booking-card-top">
@@ -495,7 +580,11 @@ function bookingCard(booking) {
       </div>
       <div class="booking-card-footer">
         <strong>${money(booking.total)}</strong>
-        ${canCancel ? `<button class="button button-outline-dark button-small" type="button" data-cancel-booking="${escapeHtml(booking.id)}">Cancel booking</button>` : `<span class="detail-kicker">${escapeHtml(booking.booking_code)}</span>`}
+        <div class="booking-actions">
+          ${canPay ? `<button class="button button-primary button-small" type="button" data-pay-booking="${escapeHtml(booking.id)}" data-movie-title="${escapeHtml(booking.movie_title)}">Pay now</button>` : ""}
+          ${canCancel ? `<button class="button button-outline-dark button-small" type="button" data-cancel-booking="${escapeHtml(booking.id)}">Cancel</button>` : ""}
+          ${!canPay && !canCancel ? `<span class="detail-kicker">${escapeHtml(booking.booking_code)}</span>` : ""}
+        </div>
       </div>
     </article>`;
 }
@@ -514,6 +603,21 @@ async function openBookings() {
           await request(`/bookings/${encodeURIComponent(button.dataset.cancelBooking)}/cancel`, {
             method: "POST",
             body: "{}",
+          });
+          list.querySelectorAll("[data-pay-booking]").forEach((button) => {
+            button.addEventListener("click", async () => {
+              button.disabled = true;
+              try {
+                await startPaymentCheckout(
+                  button.dataset.payBooking,
+                  button.dataset.movieTitle,
+                );
+              } catch (error) {
+                showToast(displayError(error), true);
+              } finally {
+                button.disabled = false;
+              }
+            });
           });
           showToast("Booking cancelled. Those seats are available again.");
           await openBookings();

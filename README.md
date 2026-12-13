@@ -85,9 +85,9 @@ appropriate project limits and email protections before production use.
 
 Visit `/` for the responsive CineBook web experience. Browse and filter the
 published catalog, inspect showtimes, choose available seats, and create a
-pending booking. Sign in or register from the page to reserve seats; use
-“My bookings” to view or cancel pending bookings. The interface is served by
-Flask and uses the same JSON API as other clients.
+booking. Sign in or register from the page to reserve seats and complete
+checkout; use “My bookings” to view or cancel pending bookings. The interface
+is served by Flask and uses the same JSON API as other clients.
 
 `GET /movies` serves the local published catalog and supports `q`, `genre`,
 `language`, `city`, `status`, `sort`, `page`, and `per_page` filters. Sort by
@@ -160,6 +160,25 @@ to 3600. `BOOKING_CONVENIENCE_FEE` is a fixed per-booking amount and
 pricing does not add fees or taxes until configured. The server calculates the
 totals from show-seat prices and does not accept client-supplied prices.
 
+### Payments
+
+Configure Razorpay test credentials in development and live credentials only
+in the production secret manager: `RAZORPAY_KEY_ID`, `RAZORPAY_KEY_SECRET`,
+and `RAZORPAY_WEBHOOK_SECRET`. Without the key ID and key secret, payment order
+creation returns HTTP 503; booking and seat selection remain available.
+
+The server creates Razorpay orders using the stored booking total, verifies
+the Checkout signature, and retrieves the payment from Razorpay before marking
+a booking confirmed. Enable automatic capture in Razorpay. Configure a
+`payment.captured` and `payment.failed` webhook pointing to
+`https://<your-host>/payments/webhook`; webhook signatures are checked using
+the webhook secret. Keep payment credentials server-side and never accept
+client-supplied totals or payment status.
+
+If capture arrives after a booking has expired or otherwise become inactive,
+the payment is recorded and a pending refund record is created for reconciliation.
+Refund processing is not automated yet and requires operator follow-up.
+
 ### Run the application
 
 With `.env` configured, start the development server:
@@ -192,6 +211,9 @@ pytest
 | `BOOKING_CONVENIENCE_FEE` | Fixed fee per booking, defaults to `0.00`. |
 | `BOOKING_TAX_RATE` | Tax fraction applied to subtotal plus fee, from `0` to `1`; defaults to `0.00`. |
 | `PENDING_BOOKING_TTL_SECONDS` | Pending booking lifetime (60–3600 seconds), defaults to 600. |
+| `RAZORPAY_KEY_ID` | Razorpay Checkout public key ID; required to start payments. |
+| `RAZORPAY_KEY_SECRET` | Server-side Razorpay API and checkout signature secret. |
+| `RAZORPAY_WEBHOOK_SECRET` | Server-side secret configured for Razorpay webhooks. |
 
 Production configuration keeps session cookies secure, HTTP-only, and
 SameSite=Lax. Do not use the development configuration behind a public

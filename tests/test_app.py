@@ -1,4 +1,5 @@
 import hashlib
+import hmac
 from datetime import datetime, timedelta, timezone
 from uuid import uuid4
 
@@ -218,6 +219,41 @@ def app():
                     show_seat_id INTEGER NOT NULL,
                     status TEXT NOT NULL DEFAULT 'HELD',
                     price NUMERIC NOT NULL
+                )
+                """
+            )
+        )
+        db.session.execute(
+            text(
+                """
+                CREATE TABLE payments (
+                    id TEXT PRIMARY KEY,
+                    booking_id TEXT NOT NULL,
+                    provider TEXT NOT NULL DEFAULT 'razorpay',
+                    provider_order_id TEXT UNIQUE,
+                    provider_payment_id TEXT UNIQUE,
+                    status TEXT NOT NULL DEFAULT 'CREATED',
+                    amount NUMERIC NOT NULL,
+                    currency TEXT NOT NULL DEFAULT 'INR',
+                    captured_at TIMESTAMP,
+                    created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                    updated_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP
+                )
+                """
+            )
+        )
+        db.session.execute(
+            text(
+                """
+                CREATE TABLE refunds (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    payment_id TEXT NOT NULL,
+                    provider_refund_id TEXT UNIQUE,
+                    status TEXT NOT NULL DEFAULT 'PENDING',
+                    amount NUMERIC NOT NULL,
+                    reason TEXT,
+                    created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                    updated_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP
                 )
                 """
             )
@@ -1271,3 +1307,312 @@ def test_booking_uses_server_configured_fee_and_tax(app):
     assert booking.get_json()["convenience_fee"] == "5.00"
     assert booking.get_json()["tax"] == "20.50"
     assert booking.get_json()["total"] == "225.50"
+
+
+def test_razorpay_checkout_verification_confirms_booking(
+    app, monkeypatch
+):
+    app.config["RAZORPAY_KEY_ID"] = "rzp_test_public"
+    app.config["RAZORPAY_KEY_SECRET"] = "test-key-secret"
+    show_id, seat_ids, show_seat_ids = _seed_show_with_seats(app, seat_count=1)
+    client = app.test_client()
+    other_client = app.test_client()
+    _login_as_test_user(app, client, "CUSTOMER")
+    _login_as_test_user(app, other_client, "CUSTOMER")
+    lock = client.post(
+        f"/shows/{show_id}/locks",
+        json={"seat_ids": seat_ids},
+    ).get_json()
+    booking = client.post(
+        "/bookings",
+        json={"show_id": show_id, "lock_token": lock["lock_token"]},
+    ).get_json()
+    provider_calls = {}
+
+    def fake_create_order(url, *, auth, json, timeout):
+        provider_calls["order"] = (url, auth, json, timeout)
+        return httpx.Response(
+            200,
+            json={"id": "order_cinebook_test"},
+            request=httpx.Request("POST", url),
+        )
+
+    def fake_get_payment(url, *, auth, timeout):
+        provider_calls["payment"] = (url, auth, timeout)
+        return httpx.Response(
+            200,
+            json={
+                "id": "pay_cinebook_test",
+                "order_id": "order_cinebook_test",
+                "amount": 20000,
+                "currency": "INR",
+                "status": "captured",
+            },
+            request=httpx.Request("GET", url),
+        )
+
+    monkeypatch.setattr(
+        "app.services.payment_service.httpx.post", fake_create_order
+    )
+    monkeypatch.setattr(
+        "app.services.payment_service.httpx.get", fake_get_payment
+    )
+    unauthorized = other_client.post(
+        f"/payments/bookings/{booking['id']}/order",
+        json={},
+    )
+    assert unauthorized.status_code == 409
+    order_response = client.post(
+        f"/payments/bookings/{booking['id']}/order",
+        json={},
+    )
+
+    assert order_response.status_code == 201
+    order = order_response.get_json()
+    assert order == {
+        "key_id": "rzp_test_public",
+        "order_id": "order_cinebook_test",
+        "amount": 20000,
+        "currency": "INR",
+        "booking_id": booking["id"],
+    }
+    assert provider_calls["order"][1] == (
+        "rzp_test_public",
+        "test-key-secret",
+    )
+    assert provider_calls["order"][2]["amount"] == 20000
+    order_retry = client.post(
+        f"/payments/bookings/{booking['id']}/order",
+        json={},
+    )
+    assert order_retry.status_code == 201
+    assert order_retry.get_json()["order_id"] == order["order_id"]
+    assert provider_calls["order"][2]["receipt"]
+
+    signature = hmac.new(
+        b"test-key-secret",
+        b"order_cinebook_test|pay_cinebook_test",
+        hashlib.sha256,
+    ).hexdigest()
+    invalid_signature = client.post(
+        f"/payments/bookings/{booking['id']}/verify",
+        json={
+            "order_id": "order_cinebook_test",
+            "payment_id": "pay_cinebook_test",
+            "signature": "invalid",
+        },
+    )
+    assert invalid_signature.status_code == 400
+    assert invalid_signature.get_json()["error"] == "invalid_payment_signature"
+    verified = client.post(
+        f"/payments/bookings/{booking['id']}/verify",
+        json={
+            "order_id": "order_cinebook_test",
+            "payment_id": "pay_cinebook_test",
+            "signature": signature,
+        },
+    )
+    assert verified.status_code == 200
+    assert verified.get_json()["booking"]["status"] == "CONFIRMED"
+    assert provider_calls["payment"][1] == (
+        "rzp_test_public",
+        "test-key-secret",
+    )
+    with app.app_context():
+        show_status = db.session.execute(
+            text("SELECT status FROM show_seats WHERE id = :id"),
+            {"id": show_seat_ids[0]},
+        ).scalar_one()
+        booking_seat_status = db.session.execute(
+            text("SELECT status FROM booking_seats WHERE booking_id = :id"),
+            {"id": booking["id"]},
+        ).scalar_one()
+        payment_status = db.session.execute(
+            text("SELECT status FROM payments WHERE provider_order_id = :id"),
+            {"id": "order_cinebook_test"},
+        ).scalar_one()
+    assert show_status == "BOOKED"
+    assert booking_seat_status == "CONFIRMED"
+    assert payment_status == "CAPTURED"
+
+
+def test_razorpay_webhook_signature_and_capture_are_idempotent(
+    app, monkeypatch
+):
+    app.config["RAZORPAY_KEY_ID"] = "rzp_test_public"
+    app.config["RAZORPAY_KEY_SECRET"] = "test-key-secret"
+    app.config["RAZORPAY_WEBHOOK_SECRET"] = "test-webhook-secret"
+    show_id, seat_ids, _ = _seed_show_with_seats(app, seat_count=1)
+    client = app.test_client()
+    _login_as_test_user(app, client, "CUSTOMER")
+    lock = client.post(
+        f"/shows/{show_id}/locks",
+        json={"seat_ids": seat_ids},
+    ).get_json()
+    booking = client.post(
+        "/bookings",
+        json={"show_id": show_id, "lock_token": lock["lock_token"]},
+    ).get_json()
+    monkeypatch.setattr(
+        "app.services.payment_service.httpx.post",
+        lambda url, *args, **kwargs: httpx.Response(
+            200,
+            json={"id": "order_webhook_test"},
+            request=httpx.Request("POST", url),
+        ),
+    )
+    assert (
+        client.post(
+            f"/payments/bookings/{booking['id']}/order",
+            json={},
+        ).status_code
+        == 201
+    )
+    body = (
+        b'{"event":"payment.captured","payload":{"payment":{"entity":'
+        b'{"id":"pay_webhook_test","order_id":"order_webhook_test",'
+        b'"amount":20000,"currency":"INR"}}}}'
+    )
+    invalid = client.post(
+        "/payments/webhook",
+        data=body,
+        headers={"X-Razorpay-Signature": "invalid"},
+    )
+    assert invalid.status_code == 400
+    assert invalid.get_json()["error"] == "invalid_webhook_signature"
+
+    signature = hmac.new(
+        b"test-webhook-secret", body, hashlib.sha256
+    ).hexdigest()
+    for _ in range(2):
+        captured = client.post(
+            "/payments/webhook",
+            data=body,
+            headers={"X-Razorpay-Signature": signature},
+        )
+        assert captured.status_code == 200
+    with app.app_context():
+        status = db.session.execute(
+            text("SELECT status FROM bookings WHERE id = :id"),
+            {"id": booking["id"]},
+        ).scalar_one()
+        refunds = db.session.execute(
+            text("SELECT COUNT(*) FROM refunds")
+        ).scalar_one()
+    assert status == "CONFIRMED"
+    assert refunds == 0
+
+
+def test_payment_order_requires_provider_configuration(app):
+    show_id, seat_ids, _ = _seed_show_with_seats(app, seat_count=1)
+    client = app.test_client()
+    _login_as_test_user(app, client, "CUSTOMER")
+    lock = client.post(
+        f"/shows/{show_id}/locks",
+        json={"seat_ids": seat_ids},
+    ).get_json()
+    booking = client.post(
+        "/bookings",
+        json={"show_id": show_id, "lock_token": lock["lock_token"]},
+    ).get_json()
+
+    response = client.post(
+        f"/payments/bookings/{booking['id']}/order",
+        json={},
+    )
+
+    assert response.status_code == 503
+    assert response.get_json()["error"] == "payment_provider_not_configured"
+
+
+def test_late_payment_capture_creates_one_pending_refund(app, monkeypatch):
+    app.config["RAZORPAY_KEY_ID"] = "rzp_test_public"
+    app.config["RAZORPAY_KEY_SECRET"] = "test-key-secret"
+    app.config["RAZORPAY_WEBHOOK_SECRET"] = "test-webhook-secret"
+    show_id, seat_ids, show_seat_ids = _seed_show_with_seats(app, seat_count=1)
+    client = app.test_client()
+    _login_as_test_user(app, client, "CUSTOMER")
+    lock = client.post(
+        f"/shows/{show_id}/locks",
+        json={"seat_ids": seat_ids},
+    ).get_json()
+    booking = client.post(
+        "/bookings",
+        json={"show_id": show_id, "lock_token": lock["lock_token"]},
+    ).get_json()
+    monkeypatch.setattr(
+        "app.services.payment_service.httpx.post",
+        lambda url, **kwargs: httpx.Response(
+            200,
+            json={"id": "order_late_capture"},
+            request=httpx.Request("POST", url),
+        ),
+    )
+    order = client.post(
+        f"/payments/bookings/{booking['id']}/order",
+        json={},
+    )
+    assert order.status_code == 201
+    with app.app_context():
+        db.session.execute(
+            text(
+                """
+                UPDATE bookings
+                SET status = 'EXPIRED', expires_at = :expires_at
+                WHERE id = :id
+                """
+            ),
+            {
+                "id": booking["id"],
+                "expires_at": (
+                    datetime.now(timezone.utc) - timedelta(minutes=1)
+                ).strftime("%Y-%m-%d %H:%M:%S"),
+            },
+        )
+        db.session.execute(
+            text(
+                """
+                UPDATE booking_seats SET status = 'EXPIRED'
+                WHERE booking_id = :id
+                """
+            ),
+            {"id": booking["id"]},
+        )
+        db.session.execute(
+            text(
+                "UPDATE show_seats SET status = 'AVAILABLE' WHERE id = :id"
+            ),
+            {"id": show_seat_ids[0]},
+        )
+        db.session.execute(
+            text("DELETE FROM seat_locks WHERE show_seat_id = :id"),
+            {"id": show_seat_ids[0]},
+        )
+        db.session.commit()
+
+    body = (
+        b'{"event":"payment.captured","payload":{"payment":{"entity":'
+        b'{"id":"pay_late_capture","order_id":"order_late_capture",'
+        b'"amount":20000,"currency":"INR"}}}}'
+    )
+    signature = hmac.new(
+        b"test-webhook-secret", body, hashlib.sha256
+    ).hexdigest()
+    for _ in range(2):
+        response = client.post(
+            "/payments/webhook",
+            data=body,
+            headers={"X-Razorpay-Signature": signature},
+        )
+        assert response.status_code == 200
+    with app.app_context():
+        payment_status = db.session.execute(
+            text("SELECT status FROM payments WHERE provider_order_id = :id"),
+            {"id": "order_late_capture"},
+        ).scalar_one()
+        refund = db.session.execute(
+            text("SELECT status, amount FROM refunds")
+        ).one()
+    assert payment_status == "CAPTURED"
+    assert refund.status == "PENDING"
+    assert str(refund.amount) == "200"

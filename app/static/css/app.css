@@ -130,7 +130,10 @@ h1, h2, h3, p { margin-top: 0; }
 .modal-close { position: sticky; z-index: 5; top: 15px; float: right; width: 38px; height: 38px; margin: 15px 15px -53px 0; border: 1px solid #ffffff70; border-radius: 50%; background: #111b; color: #fff; font-size: 25px; line-height: 1; }
 .modal-close:hover { background: #111; }
 .modal-content { padding: 38px; }
-.movie-detail-hero { min-height: 245px; padding: 37px; display: flex; align-items: end; background: linear-gradient(90deg, #111e, #1114), linear-gradient(135deg, #4b5360, #b98d57); background-position: center; background-size: cover; color: #fff; }
+.movie-detail-hero { position: relative; min-height: 245px; padding: 37px; display: flex; align-items: end; overflow: hidden; background: linear-gradient(135deg, #4b5360, #b98d57); color: #fff; }
+.movie-detail-hero::after { position: absolute; inset: 0; background: linear-gradient(90deg, #111e, #1114); content: ""; }
+.movie-detail-background { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: cover; }
+.movie-detail-hero h2 { position: relative; z-index: 1; }
 .movie-detail-hero h2 { max-width: 570px; margin: 0; font-family: var(--serif); font-size: clamp(35px, 6vw, 58px); font-weight: 400; line-height: .99; }
 .movie-detail-body { padding: 29px 38px 38px; }
 .detail-kicker { margin: 0 0 12px; color: #a77a2e; font-size: 9px; font-weight: 700; letter-spacing: .14em; }
@@ -182,6 +185,7 @@ h1, h2, h3, p { margin-top: 0; }
 .booking-status { height: fit-content; padding: 6px 8px; background: #eee9dc; color: #765a2c; font-size: 7px; font-weight: 700; letter-spacing: .08em; }
 .booking-card-footer { margin-top: 14px; display: flex; align-items: center; justify-content: space-between; gap: 12px; }
 .booking-card-footer strong { font-family: var(--serif); font-size: 18px; font-weight: 400; }
+.booking-actions { display: flex; flex-wrap: wrap; align-items: center; justify-content: flex-end; gap: 7px; }
 .button-small { min-height: 31px; padding-inline: 10px; font-size: 8px; }
 .toast { position: fixed; z-index: 20; right: 22px; bottom: 22px; max-width: min(360px, calc(100% - 44px)); padding: 13px 17px; border: 1px solid #ffffff1a; background: var(--night); color: var(--white); box-shadow: 0 10px 35px #0003; font-size: 10px; line-height: 1.5; opacity: 0; pointer-events: none; transform: translateY(10px); transition: .2s ease; }
 .toast.visible { opacity: 1; transform: translateY(0); }

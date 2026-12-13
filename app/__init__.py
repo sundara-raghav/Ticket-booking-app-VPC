@@ -29,6 +29,9 @@ def create_app(
     app.config["SUPABASE_URL"] = os.getenv("SUPABASE_URL")
     app.config["SUPABASE_ANON_KEY"] = os.getenv("SUPABASE_ANON_KEY")
     app.config["TMDB_ACCESS_TOKEN"] = os.getenv("TMDB_ACCESS_TOKEN")
+    app.config["RAZORPAY_KEY_ID"] = os.getenv("RAZORPAY_KEY_ID")
+    app.config["RAZORPAY_KEY_SECRET"] = os.getenv("RAZORPAY_KEY_SECRET")
+    app.config["RAZORPAY_WEBHOOK_SECRET"] = os.getenv("RAZORPAY_WEBHOOK_SECRET")
     if environment != "testing":
         app.config["SECRET_KEY"] = os.getenv("SECRET_KEY")
 
@@ -72,6 +75,7 @@ def create_app(
     from .blueprints.auth import auth_bp
     from .blueprints.bookings import bookings_bp
     from .blueprints.movies import movies_bp
+    from .blueprints.payments import payments_bp
     from .blueprints.shows import shows_bp
     from .blueprints.theatres import theatres_bp
     from .blueprints.web import web_bp
@@ -81,6 +85,7 @@ def create_app(
     app.register_blueprint(auth_bp)
     app.register_blueprint(bookings_bp)
     app.register_blueprint(movies_bp)
+    app.register_blueprint(payments_bp)
     app.register_blueprint(shows_bp)
     app.register_blueprint(theatres_bp)
     app.register_blueprint(web_bp)
